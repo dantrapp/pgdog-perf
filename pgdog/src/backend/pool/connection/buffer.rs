@@ -52,85 +52,172 @@ impl Buffer {
     /// Sort the buffer in specified order, using the decoder to convert
     /// Postgres column values to Rust values we can sort.
     pub(super) fn sort(&mut self, columns: &[OrderBy], decoder: &Decoder) {
-        // Calculate column indices once, since
-        // fetching indices by name is O (number of columns).
-        let mut cols = vec![];
+        self.sort_with_limit(columns, decoder, None);
+    }
+
+    /// Sort the buffer, optionally retaining only the first `keep_first` rows
+    /// (`offset + limit`) via `select_nth_unstable_by` before ordering the prefix.
+    pub(super) fn sort_with_limit(
+        &mut self,
+        columns: &[OrderBy],
+        decoder: &Decoder,
+        keep_first: Option<usize>,
+    ) {
+        if columns.is_empty() || self.buffer.len() <= 1 {
+            if let Some(k) = keep_first {
+                self.buffer.truncate(k);
+            }
+            return;
+        }
+
+        if let Some(0) = keep_first {
+            self.buffer.clear();
+            return;
+        }
+
+        // Calculate column indices once, since fetching indices by name is O(number of columns).
+        let mut cols: smallvec::SmallVec<[OrderBy; 2]> = smallvec::SmallVec::new();
         for column in columns {
             match column {
-                OrderBy::Asc(..) => cols.push(column.clone()),
+                OrderBy::Asc(..) | OrderBy::Desc(..) | OrderBy::AscVectorL2(_, _) => {
+                    cols.push(column.clone())
+                }
                 OrderBy::AscColumn(name, nulls) => {
                     if let Some(index) = decoder.row_description().field_index(name) {
                         cols.push(OrderBy::Asc(index + 1, *nulls));
                     }
-                    // TODO: Error out instead of silently not sorting.
                 }
-                OrderBy::Desc(..) => cols.push(column.clone()),
                 OrderBy::DescColumn(name, nulls) => {
                     if let Some(index) = decoder.row_description().field_index(name) {
                         cols.push(OrderBy::Desc(index + 1, *nulls));
                     }
-                    // TODO: Error out instead of silently not sorting.
                 }
-                OrderBy::AscVectorL2(_, _) => cols.push(column.clone()),
                 OrderBy::AscVectorL2Column(name, vector) => {
                     if let Some(index) = decoder.row_description().field_index(name) {
                         cols.push(OrderBy::AscVectorL2(index + 1, vector.clone()));
                     }
-                    // TODO: Error out instead of silently not sorting.
                 }
-            };
+            }
         }
 
-        // Sort rows.
-        let order_by = move |a: &DataRow, b: &DataRow| -> Ordering {
-            cols.iter()
-                .filter_map(|col| {
-                    let index = col.index();
-                    let asc = col.asc();
-                    let nulls_first = col.nulls_first();
-                    let index = index?;
-                    let left = a.get_column(index, decoder);
-                    let right = b.get_column(index, decoder);
+        if cols.is_empty() {
+            if let Some(k) = keep_first {
+                self.buffer.truncate(k);
+            }
+            return;
+        }
 
-                    match (left, right) {
-                        (Ok(Some(left)), Ok(Some(right))) => {
-                            // Handle the special vector case.
-                            if let OrderBy::AscVectorL2(_, vector) = col {
-                                let left: Option<Vector> = left.value.try_into().ok();
-                                let right: Option<Vector> = right.value.try_into().ok();
+        enum SortKey {
+            Datum(Option<Datum>),
+            VectorDist(Option<f32>),
+        }
 
-                                if let (Some(left), Some(right)) = (left, right) {
-                                    let left = left.distance_l2(vector);
-                                    let right = right.distance_l2(vector);
-
-                                    left.partial_cmp(&right)
-                                } else {
-                                    Some(Ordering::Equal)
-                                }
-                            } else {
-                                let null = if nulls_first {
-                                    Ordering::Less
-                                } else {
-                                    Ordering::Greater
-                                };
-                                match (&left.value, &right.value) {
-                                    (Datum::Null, Datum::Null) => Some(Ordering::Equal),
-                                    (Datum::Null, _) => Some(null),
-                                    (_, Datum::Null) => Some(null.reverse()),
-                                    (a, b) if asc => a.partial_cmp(b),
-                                    (a, b) => b.partial_cmp(a),
-                                }
-                            }
-                        }
-
-                        _ => Some(Ordering::Equal),
+        #[inline]
+        fn extract_key(row: &DataRow, col: &OrderBy, decoder: &Decoder) -> SortKey {
+            let Some(index) = col.index() else {
+                return SortKey::Datum(None);
+            };
+            match row.get_column(index, decoder) {
+                Ok(Some(val)) => {
+                    if let OrderBy::AscVectorL2(_, vector) = col {
+                        let dist = TryInto::<Vector>::try_into(val.value)
+                            .ok()
+                            .map(|v| v.distance_l2_squared(vector));
+                        SortKey::VectorDist(dist)
+                    } else {
+                        SortKey::Datum(Some(val.value))
                     }
-                })
-                .reduce(Ordering::then)
-                .unwrap_or(Ordering::Equal)
-        };
+                }
+                _ => match col {
+                    OrderBy::AscVectorL2(_, _) => SortKey::VectorDist(None),
+                    _ => SortKey::Datum(None),
+                },
+            }
+        }
 
-        self.buffer.make_contiguous().sort_by(order_by);
+        #[inline]
+        fn cmp_key(left: &SortKey, right: &SortKey, col: &OrderBy) -> Ordering {
+            match (left, right) {
+                (SortKey::VectorDist(Some(a)), SortKey::VectorDist(Some(b))) => {
+                    a.partial_cmp(b).unwrap_or(Ordering::Equal)
+                }
+                (SortKey::Datum(Some(a)), SortKey::Datum(Some(b))) => {
+                    let null_ord = if col.nulls_first() {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    };
+                    match (a, b) {
+                        (Datum::Null, Datum::Null) => Ordering::Equal,
+                        (Datum::Null, _) => null_ord,
+                        (_, Datum::Null) => null_ord.reverse(),
+                        (a, b) if col.asc() => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+                        (a, b) => b.partial_cmp(a).unwrap_or(Ordering::Equal),
+                    }
+                }
+                _ => Ordering::Equal,
+            }
+        }
+
+        let n = self.buffer.len();
+        let mut slots: Vec<Option<DataRow>> = self.buffer.drain(..).map(Some).collect();
+
+        if cols.len() == 1 {
+            let col = &cols[0];
+            let mut keyed: Vec<(SortKey, usize)> = slots
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (extract_key(row.as_ref().unwrap(), col, decoder), i))
+                .collect();
+            let cmp = |(ka, ia): &(SortKey, usize), (kb, ib): &(SortKey, usize)| {
+                cmp_key(ka, kb, col).then_with(|| ia.cmp(ib))
+            };
+            if let Some(k) = keep_first
+                && k < n
+            {
+                keyed.select_nth_unstable_by(k, cmp);
+                keyed.truncate(k);
+            }
+            keyed.sort_by(cmp);
+            self.buffer.reserve(keyed.len());
+            for (_, idx) in keyed {
+                self.buffer.push_back(slots[idx].take().unwrap());
+            }
+        } else {
+            let mut keyed: Vec<(smallvec::SmallVec<[SortKey; 2]>, usize)> = slots
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let r = row.as_ref().unwrap();
+                    let keys = cols
+                        .iter()
+                        .map(|col| extract_key(r, col, decoder))
+                        .collect();
+                    (keys, i)
+                })
+                .collect();
+            let cmp = |(ka, ia): &(smallvec::SmallVec<[SortKey; 2]>, usize),
+                       (kb, ib): &(smallvec::SmallVec<[SortKey; 2]>, usize)| {
+                for ((a, b), col) in ka.iter().zip(kb.iter()).zip(cols.iter()) {
+                    let ord = cmp_key(a, b, col);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                ia.cmp(ib)
+            };
+            if let Some(k) = keep_first
+                && k < n
+            {
+                keyed.select_nth_unstable_by(k, cmp);
+                keyed.truncate(k);
+            }
+            keyed.sort_by(cmp);
+            self.buffer.reserve(keyed.len());
+            for (_, idx) in keyed {
+                self.buffer.push_back(slots[idx].take().unwrap());
+            }
+        }
     }
 
     /// Execute aggregate functions.
@@ -733,5 +820,83 @@ mod test {
         buf.distinct();
 
         assert_eq!(buf.buffer.len(), 3);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_buffer_sort_and_limit() {
+        use std::time::Instant;
+
+        const ROWS: usize = 20_000;
+        let rd = RowDescription::new(&[
+            Field::bigint("id"),
+            Field::double("score"),
+            Field::text("tenant"),
+            Field::bigint("ts"),
+        ]);
+        let decoder = Decoder::from(rd);
+
+        let mut base = Buffer::default();
+        for i in 0..ROWS {
+            let id = ((i.wrapping_mul(2654435761)) % ROWS) as i64;
+            let score = ((i.wrapping_mul(1103515245).wrapping_add(12345)) % 100_000) as f64 / 100.0;
+            let mut dr = DataRow::new();
+            dr.add(id)
+                .add(score)
+                .add(format!("tenant-{:04}", i % 250))
+                .add(1_765_000_000_i64 + (i as i64));
+            base.add(dr.message()).unwrap();
+        }
+
+        let order_cols = [
+            OrderBy::Desc(2, Nulls::Default),
+            OrderBy::Asc(1, Nulls::Default),
+        ];
+        let limit_cfg = Limit {
+            limit: Some(100),
+            offset: Some(0),
+        };
+
+        let mut best_sort_ms = f64::MAX;
+        let mut first_id = 0_i64;
+        for _ in 0..5 {
+            let mut buf = base.clone();
+            let t = Instant::now();
+            buf.sort(&order_cols, &decoder);
+            buf.limit(&limit_cfg);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            buf.mark_full();
+            let first = DataRow::from_bytes(buf.take().unwrap().to_bytes()).unwrap();
+            first_id = first.get::<i64>(0, Format::Text).unwrap();
+            if ms < best_sort_ms {
+                best_sort_ms = ms;
+            }
+        }
+
+        let mut best_partial_ms = f64::MAX;
+        let mut partial_id = 0_i64;
+        for _ in 0..5 {
+            let mut buf = base.clone();
+            let t = Instant::now();
+            buf.sort_with_limit(&order_cols, &decoder, Some(100));
+            buf.limit(&limit_cfg);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            buf.mark_full();
+            let first = DataRow::from_bytes(buf.take().unwrap().to_bytes()).unwrap();
+            partial_id = first.get::<i64>(0, Format::Text).unwrap();
+            if ms < best_partial_ms {
+                best_partial_ms = ms;
+            }
+        }
+        assert_eq!(first_id, partial_id);
+
+        eprintln!(
+            "BENCH pgdog::Buffer::sort (20k rows text double/bigint): best={:.2}ms (top_id={})",
+            best_sort_ms, first_id
+        );
+        eprintln!(
+            "BENCH pgdog::Buffer::sort_with_limit (20k rows text double/bigint, LIMIT 100): best={:.2}ms (top_id={})",
+            best_partial_ms, partial_id
+        );
     }
 }

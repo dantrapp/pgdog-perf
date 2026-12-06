@@ -56,12 +56,15 @@ impl FromDataType for Double {
     fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error> {
         match encoding {
             Format::Text => {
-                let s = String::decode(bytes, encoding)?;
-                match s.to_uppercase().as_str() {
-                    "NAN" => Ok(Double(f64::NAN)),
-                    "INFINITY" => Ok(Double(f64::INFINITY)),
-                    "-INFINITY" => Ok(Double(f64::NEG_INFINITY)),
-                    _ => s.parse::<f64>().map(Double).map_err(Error::NotFloat),
+                let s = std::str::from_utf8(bytes)?;
+                if s.eq_ignore_ascii_case("nan") {
+                    Ok(Double(f64::NAN))
+                } else if s.eq_ignore_ascii_case("infinity") {
+                    Ok(Double(f64::INFINITY))
+                } else if s.eq_ignore_ascii_case("-infinity") {
+                    Ok(Double(f64::NEG_INFINITY))
+                } else {
+                    s.parse::<f64>().map(Double).map_err(Error::NotFloat)
                 }
             }
             Format::Binary => {
@@ -80,18 +83,17 @@ impl FromDataType for Double {
     fn encode(&self, encoding: Format) -> Result<Bytes, Error> {
         match encoding {
             Format::Text => {
-                let s = if self.0.is_nan() {
-                    "NaN".to_string()
+                if self.0.is_nan() {
+                    Ok(Bytes::from_static(b"NaN"))
                 } else if self.0.is_infinite() {
                     if self.0.is_sign_positive() {
-                        "Infinity".to_string()
+                        Ok(Bytes::from_static(b"Infinity"))
                     } else {
-                        "-Infinity".to_string()
+                        Ok(Bytes::from_static(b"-Infinity"))
                     }
                 } else {
-                    self.0.to_string()
-                };
-                Ok(Bytes::copy_from_slice(s.as_bytes()))
+                    Ok(Bytes::from(self.0.to_string().into_bytes()))
+                }
             }
             Format::Binary => {
                 let mut buf = BytesMut::new();

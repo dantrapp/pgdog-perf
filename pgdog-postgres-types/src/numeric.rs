@@ -105,8 +105,8 @@ impl FromDataType for Numeric {
     fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error> {
         match encoding {
             Format::Text => {
-                let s = String::decode(bytes, encoding)?;
-                match Decimal::from_str(&s) {
+                let s = std::str::from_utf8(bytes)?;
+                match Decimal::from_str(s) {
                     Ok(decimal) => Ok(Self {
                         value: NumericValue::Number(decimal),
                     }),

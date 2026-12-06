@@ -10,7 +10,7 @@ impl FromDataType for i32 {
             }
 
             Format::Text => {
-                let s = String::decode(bytes, Format::Text)?;
+                let s = std::str::from_utf8(bytes)?;
                 Ok(s.parse()?)
             }
         }

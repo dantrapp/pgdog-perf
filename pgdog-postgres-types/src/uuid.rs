@@ -8,8 +8,8 @@ impl FromDataType for Uuid {
     fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error> {
         match encoding {
             Format::Text => {
-                let s = String::decode(bytes, encoding)?;
-                Ok(Uuid::from_str(&s)?)
+                let s = std::str::from_utf8(bytes)?;
+                Ok(Uuid::from_str(s)?)
             }
 
             Format::Binary => Ok(bytes.try_into().map(Uuid::from_bytes)?),

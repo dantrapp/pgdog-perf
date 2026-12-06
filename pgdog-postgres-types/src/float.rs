@@ -9,12 +9,15 @@ impl FromDataType for Float {
     fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error> {
         match encoding {
             Format::Text => {
-                let s = String::decode(bytes, encoding)?;
-                match s.to_uppercase().as_str() {
-                    "NAN" => Ok(Float(f32::NAN)),
-                    "INFINITY" => Ok(Float(f32::INFINITY)),
-                    "-INFINITY" => Ok(Float(f32::NEG_INFINITY)),
-                    _ => s.parse::<f32>().map(Float).map_err(Error::NotFloat),
+                let s = std::str::from_utf8(bytes)?;
+                if s.eq_ignore_ascii_case("nan") {
+                    Ok(Float(f32::NAN))
+                } else if s.eq_ignore_ascii_case("infinity") {
+                    Ok(Float(f32::INFINITY))
+                } else if s.eq_ignore_ascii_case("-infinity") {
+                    Ok(Float(f32::NEG_INFINITY))
+                } else {
+                    s.parse::<f32>().map(Float).map_err(Error::NotFloat)
                 }
             }
             Format::Binary => {

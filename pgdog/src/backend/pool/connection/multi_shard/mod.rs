@@ -280,7 +280,19 @@ impl MultiShard {
                     return Err(err.into());
                 }
 
-                self.buffer.sort(self.route.order_by(), &self.decoder);
+                let can_partial_sort = plan.and_then(|p| p.having.as_deref()).is_none()
+                    && plan.and_then(|p| p.distinct_on.as_deref()).is_none()
+                    && !matches!(self.route.distinct(), Some(DistinctBy::Row));
+                let keep_first = if can_partial_sort {
+                    self.route
+                        .limit()
+                        .limit
+                        .map(|lim| self.route.limit().offset.unwrap_or(0).saturating_add(lim))
+                } else {
+                    None
+                };
+                self.buffer
+                    .sort_with_limit(self.route.order_by(), &self.decoder, keep_first);
                 match self.buffer.having_inputs(plan, &self.decoder) {
                     Ok(inputs) => self.having_inputs = inputs,
                     Err(err) => {

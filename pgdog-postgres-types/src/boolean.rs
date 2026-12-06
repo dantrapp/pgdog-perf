@@ -7,14 +7,14 @@ impl FromDataType for bool {
             return Err(Error::NotBoolean);
         }
         match encoding {
-            Format::Text => {
-                let s = String::decode(bytes, encoding)?;
-                match s.as_str() {
-                    "t" => Ok(true),
-                    "f" => Ok(false),
-                    _ => Err(Error::NotBoolean),
+            Format::Text => match bytes {
+                b"t" => Ok(true),
+                b"f" => Ok(false),
+                _ => {
+                    std::str::from_utf8(bytes)?;
+                    Err(Error::NotBoolean)
                 }
-            }
+            },
 
             Format::Binary => match bytes.get_u8() {
                 1 => Ok(true),
@@ -27,13 +27,13 @@ impl FromDataType for bool {
     fn encode(&self, encoding: Format) -> Result<Bytes, Error> {
         match encoding {
             Format::Binary => match *self {
-                true => Ok(Bytes::from(vec![1_u8])),
-                false => Ok(Bytes::from(vec![0_u8])),
+                true => Ok(Bytes::from_static(&[1_u8])),
+                false => Ok(Bytes::from_static(&[0_u8])),
             },
 
             Format::Text => match *self {
-                true => Ok(Bytes::from(b"t".to_vec())),
-                false => Ok(Bytes::from(b"f".to_vec())),
+                true => Ok(Bytes::from_static(b"t")),
+                false => Ok(Bytes::from_static(b"f")),
             },
         }
     }

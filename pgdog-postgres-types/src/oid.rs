@@ -44,7 +44,7 @@ impl FromDataType for Oid {
             }
 
             Format::Text => {
-                let s = String::decode(bytes, Format::Text)?;
+                let s = std::str::from_utf8(bytes)?;
                 Ok(Self(s.parse()?))
             }
         }

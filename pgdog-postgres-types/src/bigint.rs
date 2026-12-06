@@ -10,7 +10,7 @@ impl FromDataType for u64 {
                 Ok(bytes.as_slice().get_u64())
             }
             Format::Text => {
-                let s = String::decode(bytes, Format::Text)?;
+                let s = std::str::from_utf8(bytes)?;
                 Ok(s.parse()?)
             }
         }
@@ -50,7 +50,7 @@ impl FromDataType for i64 {
             }
 
             Format::Text => {
-                let s = String::decode(bytes, Format::Text)?;
+                let s = std::str::from_utf8(bytes)?;
                 Ok(s.parse()?)
             }
         }
