@@ -34,10 +34,16 @@ pub(crate) use statement::{PreparedPlan, Statement, StatementType};
 static CACHE: Lazy<PreparedStatements> = Lazy::new(PreparedStatements::default);
 
 #[derive(Clone, Debug)]
+pub(super) struct LocalEntry {
+    name: String,
+    cstr: Bytes,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct PreparedStatements {
     pub(super) global: Arc<RwLock<GlobalCache>>,
-    // mapping the client statement name -> __pgdog__ name from global cache
-    pub(super) local: HashMap<String, String>,
+    // mapping the client statement name -> __pgdog__ name + pre-encoded C-string from global cache
+    pub(super) local: HashMap<String, LocalEntry>,
     pub(super) level: PreparedStatementsLevel,
     pub(super) memory_used: usize,
 }
@@ -99,25 +105,75 @@ impl PreparedStatements {
     /// * `parse`: [`Parse`] message. It will be renamed in-place.
     ///
     pub(super) fn insert(&mut self, parse: &mut Parse) {
+        let reuse = {
+            let existing_global = self.local.get(parse.name()).map(|e| e.name.as_str());
+            self.global.read().try_reuse_read(parse, existing_global)
+        };
+
+        if let Some((global_name, cstr, action)) = reuse {
+            match action {
+                global_cache::ReuseAction::SameLocal => {
+                    parse.rename_bytes(cstr);
+                    return;
+                }
+                global_cache::ReuseAction::Done => {
+                    self.update_local_in_place(parse.name(), &global_name, cstr.clone(), false);
+                    parse.rename_bytes(cstr);
+                    return;
+                }
+                global_cache::ReuseAction::NeedCloseOld => {
+                    if let Some(old_name) =
+                        self.update_local_in_place(parse.name(), &global_name, cstr.clone(), true)
+                    {
+                        self.global.write().close(&old_name);
+                    }
+                    parse.rename_bytes(cstr);
+                    return;
+                }
+            }
+        }
+
         let (_new, name) = { self.global.write().insert(parse) };
         let key = parse.name();
-
-        self.insert_internal(key, &name);
-
-        parse.rename(&name)
+        let cstr = crate::net::messages::c_string_bytes(&name);
+        self.insert_internal(key, &name, cstr.clone());
+        parse.rename_bytes(cstr);
     }
 
-    fn insert_internal(&mut self, local: &str, global: &str) {
-        let existed = self.local.insert(local.to_owned(), global.to_owned());
-
-        if let Some(old_value) = existed {
-            // Key already existed, only value changed.
-            self.memory_used = self.memory_used.saturating_sub(str_mem(&old_value));
-            self.memory_used += str_mem(local);
-            self.global.write().close(&old_value);
+    /// Update `self.local` in place without allocating a new key or value `String`
+    /// when `local` already exists. Only clones and returns the previous global name
+    /// when `need_prev` is true.
+    fn update_local_in_place(
+        &mut self,
+        local: &str,
+        global: &str,
+        cstr: Bytes,
+        need_prev: bool,
+    ) -> Option<String> {
+        if let Some(entry) = self.local.get_mut(local) {
+            let old_mem = str_mem(&entry.name);
+            let prev = need_prev.then(|| entry.name.clone());
+            entry.name.clear();
+            entry.name.push_str(global);
+            entry.cstr = cstr;
+            self.memory_used = self.memory_used.saturating_sub(old_mem) + str_mem(global);
+            prev
         } else {
-            // New entry.
             self.memory_used += str_mem(local) + str_mem(global);
+            self.local.insert(
+                local.to_owned(),
+                LocalEntry {
+                    name: global.to_owned(),
+                    cstr,
+                },
+            );
+            None
+        }
+    }
+
+    fn insert_internal(&mut self, local: &str, global: &str, cstr: Bytes) {
+        if let Some(old_value) = self.update_local_in_place(local, global, cstr, true) {
+            self.global.write().close(&old_value);
         }
     }
 
@@ -139,7 +195,8 @@ impl PreparedStatements {
             )
         };
 
-        self.insert_internal(name, prepare.name());
+        let cstr = crate::net::messages::c_string_bytes(prepare.name());
+        self.insert_internal(name, prepare.name(), cstr);
 
         prepare
     }
@@ -152,14 +209,20 @@ impl PreparedStatements {
     /// Get the global unique name for a prepared statement
     /// using the name the client gave us as key.
     pub(crate) fn name(&self, name: &str) -> Option<&String> {
-        self.local.get(name)
+        self.local.get(name).map(|e| &e.name)
+    }
+
+    /// Get the pre-encoded NULL-terminated global name `Bytes` for zero-alloc renames.
+    #[inline]
+    pub(crate) fn name_cstr(&self, name: &str) -> Option<Bytes> {
+        self.local.get(name).map(|e| e.cstr.clone())
     }
 
     /// Get a globally unique `PreparedPlan` using the client name as key.
     pub(crate) fn prepared_plan(&self, name: &str) -> Option<PreparedPlan> {
         self.local
             .get(name)
-            .and_then(|name| self.global.read().prepared_plan(name))
+            .and_then(|entry| self.global.read().prepared_plan(&entry.name))
     }
 
     /// Number of prepared statements in the client's cache.
@@ -174,11 +237,11 @@ impl PreparedStatements {
     /// * `name`: Name of the prepared statement according to the client.
     ///
     pub(crate) fn close(&mut self, name: &str) {
-        if let Some(global_name) = self.local.remove(name) {
-            self.global.write().close(&global_name);
+        if let Some(entry) = self.local.remove(name) {
+            self.global.write().close(&entry.name);
             self.memory_used = self
                 .memory_used
-                .saturating_sub(str_mem(name) + str_mem(&global_name));
+                .saturating_sub(str_mem(name) + str_mem(&entry.name));
         }
     }
 
@@ -190,8 +253,8 @@ impl PreparedStatements {
         if !self.local.is_empty() {
             let mut global = self.global.write();
 
-            for global_name in self.local.values() {
-                global.close(global_name);
+            for entry in self.local.values() {
+                global.close(&entry.name);
             }
         }
 
@@ -352,7 +415,7 @@ mod test {
                 .next()
                 .unwrap()
                 .1
-                .used,
+                .used(),
             1
         );
 
@@ -367,7 +430,7 @@ mod test {
                 .next()
                 .unwrap()
                 .1
-                .used,
+                .used(),
             0
         );
     }
@@ -386,7 +449,7 @@ mod test {
 
         let global = statements.global.read();
         let first = global.statements().values().next().unwrap();
-        assert_eq!(first.used, 1);
+        assert_eq!(first.used(), 1);
         let first_name = first.name();
         drop(global);
 
@@ -401,10 +464,10 @@ mod test {
         for stmt in global.statements().values() {
             if stmt.name() == first_name {
                 // Old entry: should be decremented to 0 (no longer referenced).
-                assert_eq!(stmt.used, 0, "old entry should be decremented");
+                assert_eq!(stmt.used(), 0, "old entry should be decremented");
             } else {
                 // New entry: should stay at 1 (actively referenced).
-                assert_eq!(stmt.used, 1, "new entry should remain at used=1");
+                assert_eq!(stmt.used(), 1, "new entry should remain at used=1");
             }
         }
         drop(global);
@@ -417,17 +480,17 @@ mod test {
         assert_eq!(global.statements().len(), 3);
 
         // Exactly one entry should have used=1 (the latest).
-        let active = global.statements().values().filter(|s| s.used == 1).count();
+        let active = global.statements().values().filter(|s| s.used() == 1).count();
         assert_eq!(active, 1, "exactly one statement should be active");
 
         // The other two should have used=0.
-        let unused = global.statements().values().filter(|s| s.used == 0).count();
+        let unused = global.statements().values().filter(|s| s.used() == 0).count();
         assert_eq!(unused, 2, "old statements should be unused");
 
         let live = global
             .statements()
             .values()
-            .find(|stmt| stmt.used == 1)
+            .find(|stmt| stmt.used() == 1)
             .unwrap()
             .name();
         drop(global);
@@ -439,5 +502,80 @@ mod test {
         let global = statements.global.read();
         assert_eq!(global.len(), 1);
         assert!(global.names().contains_key(&live));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_prepared_statements_concurrent() {
+        use std::time::Instant;
+        use crate::net::messages::Bind;
+
+        const THREADS: usize = 4;
+        const ITERS_PER_THREAD: usize = 50_000;
+        let queries = [
+            "SELECT id, email, plan, created_at FROM users WHERE tenant_id = $1 AND id = $2",
+            "UPDATE orders SET status = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4",
+            "SELECT count(*) FROM events WHERE tenant_id = $1 AND kind = $2 AND ts > $3",
+            "INSERT INTO audit_log (tenant_id, actor_id, action) VALUES ($1, $2, $3)",
+        ];
+
+        let mut best_ms = f64::MAX;
+        for _ in 0..3 {
+            let shared = PreparedStatements::default();
+            // Warm up global cache with all 4 queries
+            {
+                let mut w = shared.clone();
+                for q in &queries {
+                    let mut p = ProtocolMessage::from(Parse::new_anonymous(q));
+                    w.maybe_rewrite(&mut p).unwrap();
+                }
+            }
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for tid in 0..THREADS {
+                    let mut local = shared.clone();
+                    s.spawn(move || {
+                        for i in 0..ITERS_PER_THREAD {
+                            let q = queries[(i + tid) & 3];
+                            let mut p = ProtocolMessage::from(Parse::new_anonymous(q));
+                            local.maybe_rewrite(&mut p).unwrap();
+                            let mut b = ProtocolMessage::from(Bind::new_statement(""));
+                            local.maybe_rewrite(&mut b).unwrap();
+                        }
+                    });
+                }
+            });
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if ms < best_ms {
+                best_ms = ms;
+            }
+        }
+
+        // Also benchmark c_string_buf_len on 1 KiB SQL strings (200k calls)
+        let mut sql = vec![b'a'; 1024];
+        sql.push(0);
+        let mut best_cstr_ms = f64::MAX;
+        let mut cstr_sum = 0usize;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let mut sum = 0usize;
+            for _ in 0..200_000 {
+                sum += crate::net::c_string_buf_len(std::hint::black_box(&sql));
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            cstr_sum = sum;
+            if ms < best_cstr_ms {
+                best_cstr_ms = ms;
+            }
+        }
+
+        eprintln!(
+            "BENCH pgdog::PreparedStatements::maybe_rewrite (4 threads x 50k anon Parse+Bind): best={:.2}ms",
+            best_ms
+        );
+        eprintln!(
+            "BENCH pgdog::net::c_string_buf_len (200k x 1 KiB SQL): best={:.2}ms (sum={})",
+            best_cstr_ms, cstr_sum
+        );
     }
 }

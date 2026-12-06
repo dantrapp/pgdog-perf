@@ -70,7 +70,7 @@ async fn test_discard_clears_prepared_statement_cache() {
 
     assert_eq!(client.client().prepared_statements.num_statements(), 1);
     let global = client.client().prepared_statements.global.clone();
-    assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
+    assert_eq!(global.read().statements().iter().next().unwrap().1.used(), 1);
 
     client.send_simple(Query::new("DISCARD ALL")).await;
 
@@ -81,7 +81,7 @@ async fn test_discard_clears_prepared_statement_cache() {
     expect_message!(client.read().await, ReadyForQuery);
 
     assert_eq!(client.client().prepared_statements.num_statements(), 0);
-    assert_eq!(global.read().statements().iter().next().unwrap().1.used, 0);
+    assert_eq!(global.read().statements().iter().next().unwrap().1.used(), 0);
 }
 
 #[tokio::test]
@@ -100,7 +100,7 @@ async fn test_non_all_discard_keeps_prepared_statement_cache() {
 
         let global = client.client().prepared_statements.global.clone();
         assert_eq!(client.client().prepared_statements.num_statements(), 1);
-        assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
+        assert_eq!(global.read().statements().iter().next().unwrap().1.used(), 1);
 
         client.send_simple(Query::new(query)).await;
 
@@ -115,7 +115,7 @@ async fn test_non_all_discard_keeps_prepared_statement_cache() {
             1,
             "{query} should not clear prepared statements",
         );
-        assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
+        assert_eq!(global.read().statements().iter().next().unwrap().1.used(), 1);
     }
 }
 

@@ -101,6 +101,13 @@ impl Parse {
         self.original = None;
     }
 
+    /// Rename the prepared statement using a pre-encoded NULL-terminated `Bytes` name.
+    #[inline]
+    pub(crate) fn rename_bytes(&mut self, cstr: Bytes) {
+        self.name = cstr;
+        self.original = None;
+    }
+
     /// Make this an anonymous Parse.
     pub(crate) fn anonymize(&mut self) {
         if !self.anonymous() {

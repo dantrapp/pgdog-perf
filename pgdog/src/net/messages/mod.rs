@@ -84,8 +84,15 @@ use crate::{net::Error, stats::memory::MemoryUsage};
 use bytes::Bytes;
 
 /// Encode a string as a NULL-terminated C string in a single allocation.
+#[inline]
 pub(crate) fn c_string_bytes(value: &str) -> Bytes {
-    Bytes::from([value.as_bytes(), b"\0"].concat())
+    if value.is_empty() {
+        return Bytes::from_static(b"\0");
+    }
+    let mut buf = Vec::with_capacity(value.len() + 1);
+    buf.extend_from_slice(value.as_bytes());
+    buf.push(0);
+    Bytes::from(buf)
 }
 
 /// Convert a Rust struct to a PostgreSQL wire protocol message.

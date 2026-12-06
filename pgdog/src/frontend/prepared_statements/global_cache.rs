@@ -5,6 +5,7 @@ use crate::{
 };
 use std::collections::hash_map::HashMap;
 
+use std::sync::{Arc, atomic::Ordering};
 use bytes::Bytes;
 use fnv::FnvHashSet as HashSet;
 
@@ -45,7 +46,75 @@ impl MemoryUsage for GlobalCache {
     }
 }
 
+/// Outcome of an optimistic read-lock reuse lookup in [`GlobalCache`].
+pub(super) enum ReuseAction {
+    /// The client's local key already pointed to this exact global statement;
+    /// net refcount change is zero and no write lock is required.
+    SameLocal,
+    /// New entry's `used` was incremented atomically (`>0 -> +1`) and there was
+    /// no prior local entry (or the prior entry's `used` was decremented
+    /// atomically `>1 -> -1`), so no write lock is required.
+    Done,
+    /// New entry's `used` was incremented atomically (`>0 -> +1`), but the prior
+    /// local entry had `used == 1` and must be closed under a write lock so it
+    /// is recorded in `unused`.
+    NeedCloseOld,
+}
+
 impl GlobalCache {
+    /// Optimistic read-lock fast path for `PreparedStatements::insert`.
+    ///
+    /// Succeeds whenever the statement is already cached with `used > 0`
+    /// (meaning it is not in `self.unused`). Avoids taking `RwLock::write()`,
+    /// avoids `format!("__pgdog_{counter}")`, and avoids `c_string_bytes()`.
+    pub(super) fn try_reuse_read(
+        &self,
+        parse: &Parse,
+        existing_local_global: Option<&str>,
+    ) -> Option<(Arc<str>, Bytes, ReuseAction)> {
+        let cache_key = CacheKey::Extended {
+            query: parse.query_ref(),
+            data_types: parse.data_types_ref(),
+        };
+        let entry = self.statements.get(&cache_key)?;
+
+        if existing_local_global == Some(entry.name_str()) {
+            return Some((entry.name_arc(), entry.name_cstr(), ReuseAction::SameLocal));
+        }
+
+        // Only increment while `used > 0` so we never race with `unused` bookkeeping.
+        entry
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > 0).then_some(cur + 1)
+            })
+            .ok()?;
+
+        let action = if let Some(old_name) = existing_local_global {
+            let decremented = self
+                .names
+                .get(old_name)
+                .and_then(|stmt| self.statements.get(stmt.cache_key()))
+                .is_some_and(|old_entry| {
+                    old_entry
+                        .used
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            (cur > 1).then_some(cur - 1)
+                        })
+                        .is_ok()
+                });
+            if decremented {
+                ReuseAction::Done
+            } else {
+                ReuseAction::NeedCloseOld
+            }
+        } else {
+            ReuseAction::Done
+        };
+
+        Some((entry.name_arc(), entry.name_cstr(), action))
+    }
+
     pub(crate) fn existing_cross_shard_variant_name(&self, name: &str) -> Option<String> {
         let variant_name = cross_shard_variant_name(name);
         self.cross_shard_variants
@@ -238,8 +307,9 @@ impl GlobalCache {
             let key = statement.cache_key();
 
             if let Some(entry) = self.statements.get_mut(key) {
-                entry.used = entry.used.saturating_sub(1);
-                if entry.used == 0 {
+                let prev = entry.used.get_mut();
+                *prev = prev.saturating_sub(1);
+                if *prev == 0 {
                     self.unused.insert(entry.counter);
                 }
             }
@@ -314,10 +384,11 @@ impl GlobalCache {
 
     fn reuse(&mut self, cache_key: &CacheKey) -> Option<String> {
         if let Some(entry) = self.statements.get_mut(cache_key) {
-            if entry.used == 0 {
+            let used = entry.used.get_mut();
+            if *used == 0 {
                 self.unused.remove(&entry.counter);
             }
-            entry.used += 1;
+            *used += 1;
 
             Some(entry.name())
         } else {
@@ -326,13 +397,8 @@ impl GlobalCache {
     }
 
     fn insert_internal(&mut self, name: &str, cache_key: CacheKey, statement: Statement) {
-        self.statements.insert(
-            cache_key,
-            CachedStmt {
-                counter: self.counter,
-                used: 1,
-            },
-        );
+        self.statements
+            .insert(cache_key, CachedStmt::new(self.counter, name, 1));
         self.names.insert(name.to_owned(), statement);
     }
 }
@@ -448,19 +514,19 @@ mod test {
         let stmt = cache.names.get("__pgdog_1").unwrap().clone();
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
 
-        assert_eq!(entry.used, 26);
+        assert_eq!(entry.used(), 26);
 
         for _ in 0..25 {
             cache.close("__pgdog_1");
         }
 
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 1);
+        assert_eq!(entry.used(), 1);
         assert!(cache.unused.is_empty());
 
         cache.close("__pgdog_1");
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 0);
+        assert_eq!(entry.used(), 0);
         assert!(cache.unused.contains(&1)); // __pgdog_1
 
         // let (_, name) = cache.insert_prepare(&parse);
@@ -470,7 +536,7 @@ mod test {
 
     fn used(cache: &GlobalCache, name: &str) -> usize {
         let statement = cache.names.get(name).unwrap();
-        cache.statements.get(statement.cache_key()).unwrap().used
+        cache.statements.get(statement.cache_key()).unwrap().used()
     }
 
     #[test]
@@ -538,7 +604,7 @@ mod test {
         cache.close(&name);
         let stmt = cache.names.get(&name).unwrap().clone();
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 0);
+        assert_eq!(entry.used(), 0);
         assert!(cache.unused.contains(&1));
 
         let (new_again, name_again) = cache.insert(&parse);
@@ -547,7 +613,7 @@ mod test {
         assert!(!cache.unused.contains(&1));
 
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 1);
+        assert_eq!(entry.used(), 1);
     }
 
     #[test]
@@ -610,22 +676,22 @@ mod test {
 
         let stmt = cache.names.get(&name).unwrap().clone();
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 3);
+        assert_eq!(entry.used(), 3);
 
         cache.close(&name);
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 2);
+        assert_eq!(entry.used(), 2);
         assert!(cache.unused.is_empty());
 
         cache.close(&name);
         cache.close(&name);
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 0);
+        assert_eq!(entry.used(), 0);
         assert!(cache.unused.contains(&1));
 
         cache.close(&name);
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
-        assert_eq!(entry.used, 0);
+        assert_eq!(entry.used(), 0);
     }
 
     #[test]

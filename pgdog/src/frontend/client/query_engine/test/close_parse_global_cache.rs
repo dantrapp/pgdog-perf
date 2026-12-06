@@ -25,7 +25,7 @@ async fn test_close_parse_same_name_global_cache() {
     assert_eq!(global_cache.read().len(), 1);
     let binding = global_cache.write();
     let (_, cached_stmt) = binding.statements().iter().next().unwrap();
-    assert_eq!(cached_stmt.used, 1);
+    assert_eq!(cached_stmt.used(), 1);
 
     // Verify the SQL content in the global cache
     let global_stmt_name = cached_stmt.name();

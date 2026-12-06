@@ -52,7 +52,7 @@ impl Command for ShowPreparedStatements {
                 } else {
                     Data::null()
                 })
-                .add(stmt.used)
+                .add(stmt.used())
                 .add(name_memory);
             messages.push(dr.message());
         }

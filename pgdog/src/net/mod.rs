@@ -18,7 +18,7 @@ pub(crate) use protocol_message::ProtocolMessage;
 pub(crate) use stream::{Liveness, Stream};
 pub(crate) use tweaks::tweak;
 
-use std::{io::Cursor, marker::Unpin};
+use std::marker::Unpin;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 static MAX_C_STRING_LEN: usize = 4096;
@@ -46,7 +46,7 @@ pub(crate) async fn c_string(stream: &mut (impl AsyncRead + Unpin)) -> Result<St
 ///
 /// See [`c_string`] for how this works.
 pub(crate) fn c_string_buf(buf: &mut Bytes) -> String {
-    let null_terminator = buf.iter().position(|&b| b == 0);
+    let null_terminator = memchr::memchr(0, buf);
     let raw_bytes = buf.split_to(null_terminator.unwrap_or(buf.len()));
     // Consume the null terminator if present.
     if null_terminator.is_some() {
@@ -57,20 +57,12 @@ pub(crate) fn c_string_buf(buf: &mut Bytes) -> String {
 }
 
 /// Get the length of a C-String including terminating NULL.
+#[inline]
 pub(crate) fn c_string_buf_len(buf: &[u8]) -> usize {
-    let mut cursor = Cursor::new(buf);
-    let mut len = 0;
-
-    while cursor.has_remaining() {
-        let c = cursor.get_u8();
-        len += 1;
-
-        if c == 0 {
-            break;
-        }
+    match memchr::memchr(0, buf) {
+        Some(pos) => pos + 1,
+        None => buf.len(),
     }
-
-    len
 }
 
 #[cfg(test)]

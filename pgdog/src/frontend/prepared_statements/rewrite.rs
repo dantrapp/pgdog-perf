@@ -37,9 +37,8 @@ impl<'a> Rewrite<'a> {
 
     /// Rerwrite Bind message.
     fn bind(&mut self, bind: &mut Bind) -> Result<(), Error> {
-        let name = self.statements.name(bind.statement());
-        if let Some(name) = name {
-            bind.rename(name);
+        if let Some(cstr) = self.statements.name_cstr(bind.statement()) {
+            bind.rename_bytes(cstr);
         } else if !bind.anonymous() {
             return Err(Error::MissingStatement(bind.statement().to_owned()));
         }

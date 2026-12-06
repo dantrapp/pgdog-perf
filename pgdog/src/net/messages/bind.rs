@@ -193,6 +193,13 @@ impl Bind {
         self.original = None;
     }
 
+    /// Rename this Bind message using a pre-encoded NULL-terminated `Bytes` name.
+    #[inline]
+    pub(crate) fn rename_bytes(&mut self, cstr: Bytes) {
+        self.statement = cstr;
+        self.original = None;
+    }
+
     /// Make this an anonymous Bind message.
     pub(crate) fn anonymize(&mut self) {
         if !self.anonymous() {

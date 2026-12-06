@@ -20,7 +20,7 @@ async fn test_prepared_syntax_error() {
     expect_message!(client.read().await, ReadyForQuery); // 'Z'
 
     let stmts = client.client().prepared_statements.global.clone();
-    assert_eq!(stmts.read().statements().iter().next().unwrap().1.used, 1);
+    assert_eq!(stmts.read().statements().iter().next().unwrap().1.used(), 1);
 
     // Send Terminate to trigger graceful disconnect
     client.send(Terminate).await;
@@ -36,7 +36,7 @@ async fn test_prepared_syntax_error() {
             .next()
             .unwrap()
             .1
-            .used,
+            .used(),
         0
     );
 }
