@@ -1,34 +1,71 @@
+use std::ops::Range;
+
 use super::{super::Error, header::Header, tuple::Tuple};
 
 #[derive(Clone, Default)]
 pub(crate) struct BinaryStream {
     header: Option<Header>,
     buffer: Vec<u8>,
+    read: usize,
+}
+
+pub(crate) struct RawBinaryTuple {
+    pub(crate) tuple_range: Range<usize>,
+    pub(crate) col_range: Option<Option<Range<usize>>>,
+    pub(crate) end: bool,
 }
 
 impl std::fmt::Debug for BinaryStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BinaryStream")
             .field("header", &self.header)
-            .field("buffer", &self.buffer.len())
+            .field("buffer", &(self.buffer.len() - self.read))
             .finish()
     }
 }
 
 impl BinaryStream {
     pub(crate) fn write(&mut self, bytes: &[u8]) {
-        self.buffer.extend(bytes);
+        self.buffer.extend_from_slice(bytes);
     }
 
-    pub(crate) fn tuple(&mut self) -> Result<Option<Tuple>, Error> {
+    fn compact(&mut self) {
+        if self.read > 0 {
+            let rem = self.buffer.len() - self.read;
+            self.buffer.copy_within(self.read.., 0);
+            self.buffer.truncate(rem);
+            self.read = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slice(&self, range: Range<usize>) -> &[u8] {
+        &self.buffer[range]
+    }
+
+    /// Zero-copy raw tuple scanner for `CopyParser::shard`.
+    /// Advances an internal cursor instead of shifting `self.buffer` per tuple (`O(M)` instead of `O(M^2)`).
+    pub(crate) fn next_raw_tuple(
+        &mut self,
+        target_col: usize,
+    ) -> Result<Option<RawBinaryTuple>, Error> {
         loop {
             if let Some(header) = &self.header {
-                match Tuple::read(header, &mut self.buffer.as_slice()) {
-                    Some(tuple) => {
-                        self.buffer = Vec::from(&self.buffer[tuple.bytes_read(header)..]);
-                        return Ok(Some(tuple));
+                let start = self.read;
+                match Tuple::scan_raw(header, &self.buffer[start..], target_col) {
+                    Some(scanned) => {
+                        self.read = start + scanned.len;
+                        let col_range = scanned.col_span.map(|opt| {
+                            opt.map(|r| (start + r.start)..(start + r.end))
+                        });
+                        return Ok(Some(RawBinaryTuple {
+                            tuple_range: start..(start + scanned.len),
+                            col_range,
+                            end: scanned.end,
+                        }));
                     }
-                    _ => {
+                    None => {
+                        self.compact();
                         return Ok(None);
                     }
                 }
@@ -41,41 +78,44 @@ impl BinaryStream {
         }
     }
 
-    pub(crate) fn tuples(&mut self) -> Iter<'_> {
-        Iter::new(self)
+    pub(crate) fn tuple(&mut self) -> Result<Option<Tuple>, Error> {
+        loop {
+            if let Some(header) = &self.header {
+                let mut slice = &self.buffer[self.read..];
+                match Tuple::read(header, &mut slice) {
+                    Some(tuple) => {
+                        self.read += tuple.bytes_read(header);
+                        return Ok(Some(tuple));
+                    }
+                    _ => {
+                        self.compact();
+                        return Ok(None);
+                    }
+                }
+            } else {
+                match self.header()? {
+                    Some(_) => continue,
+                    None => return Ok(None),
+                }
+            }
+        }
     }
 
     pub(crate) fn header(&mut self) -> Result<Option<&Header>, Error> {
         if self.header.is_some() {
             Ok(self.header.as_ref())
         } else {
-            let header = Header::read(&mut self.buffer.as_slice())?;
+            let mut slice = &self.buffer[self.read..];
+            let header = Header::read(&mut slice)?;
             if let Some(header) = header {
-                self.buffer = Vec::from(&self.buffer[header.bytes_read()..]);
+                self.read += header.bytes_read();
                 self.header = Some(header);
                 Ok(self.header.as_ref())
             } else {
+                self.compact();
                 Ok(None)
             }
         }
-    }
-}
-
-pub(crate) struct Iter<'a> {
-    stream: &'a mut BinaryStream,
-}
-
-impl<'a> Iter<'a> {
-    pub(super) fn new(stream: &'a mut BinaryStream) -> Self {
-        Self { stream }
-    }
-}
-
-impl Iterator for Iter<'_> {
-    type Item = Result<Tuple, Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.stream.tuple().transpose()
     }
 }
 

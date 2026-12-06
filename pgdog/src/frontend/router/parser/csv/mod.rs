@@ -104,8 +104,12 @@ impl CsvStream {
 
                 // Data incomplete.
                 ReadRecordResult::InputEmpty | ReadRecordResult::End => {
-                    self.buffer = Vec::from(&self.buffer[self.read..]);
-                    self.read = 0;
+                    if self.read > 0 {
+                        let rem = self.buffer.len() - self.read;
+                        self.buffer.copy_within(self.read.., 0);
+                        self.buffer.truncate(rem);
+                        self.read = 0;
+                    }
                     self.reader = Self::reader(self.delimiter, self.format);
                     return Ok(None);
                 }
@@ -119,7 +123,6 @@ impl CsvStream {
                         &self.null_string,
                     );
                     self.read += read;
-                    self.record.fill(0u8);
 
                     if self.headers && self.headers_record.is_none() {
                         self.headers_record = Some(record);
@@ -136,9 +139,79 @@ impl CsvStream {
         }
     }
 
-    /// Get an iterator over all records available in the buffer.
-    pub(crate) fn records(&mut self) -> impl Iterator<Item = Result<Record, super::Error>> {
-        std::iter::from_fn(|| self.record().transpose())
+    /// Borrowed zero-allocation record reader for the `CopyParser::shard` hot path.
+    ///
+    /// Returns `(written_len, ends_len)` into `self.record` / `self.ends` without
+    /// cloning field data, allocating `Vec<Range>`, or zeroing `self.record`.
+    pub(crate) fn next_record_raw(&mut self) -> Result<Option<(usize, usize)>, super::Error> {
+        loop {
+            let (result, read, written, ends) = self.reader.read_record(
+                &self.buffer[self.read..],
+                &mut self.record,
+                &mut self.ends,
+            );
+
+            match result {
+                ReadRecordResult::OutputFull => {
+                    self.record.resize(self.buffer.len() * 2 + 1, 0u8);
+                    self.reader = Self::reader(self.delimiter, self.format);
+                }
+
+                ReadRecordResult::InputEmpty | ReadRecordResult::End => {
+                    if self.read > 0 {
+                        let rem = self.buffer.len() - self.read;
+                        self.buffer.copy_within(self.read.., 0);
+                        self.buffer.truncate(rem);
+                        self.read = 0;
+                    }
+                    self.reader = Self::reader(self.delimiter, self.format);
+                    return Ok(None);
+                }
+
+                ReadRecordResult::Record => {
+                    self.read += read;
+                    if self.headers && self.headers_record.is_none() {
+                        let record = Record::new(
+                            &self.record[..written],
+                            &self.ends[..ends],
+                            self.delimiter,
+                            self.format,
+                            &self.null_string,
+                        );
+                        self.headers_record = Some(record);
+                        return Ok(None);
+                    } else {
+                        return Ok(Some((written, ends)));
+                    }
+                }
+
+                ReadRecordResult::OutputEndsFull => {
+                    return Err(super::Error::MaxCsvParserRows);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_field_str(&self, ends_len: usize, index: usize) -> Option<&str> {
+        if index >= ends_len {
+            return None;
+        }
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        let end = self.ends[index];
+        std::str::from_utf8(&self.record[start..end]).ok()
+    }
+
+    #[inline]
+    pub(crate) fn write_current_formatted(&self, written: usize, ends_len: usize, out: &mut Vec<u8>) {
+        Record::write_formatted(
+            out,
+            &self.record[..written],
+            &self.ends[..ends_len],
+            self.delimiter,
+            self.format,
+            &self.null_string,
+        );
     }
 
     /// Get headers from the CSV, if any.

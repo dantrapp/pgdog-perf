@@ -84,6 +84,77 @@ impl Tuple {
 
         Some(offset)
     }
+}
+
+pub(super) struct ScannedTuple {
+    pub(super) len: usize,
+    pub(super) end: bool,
+    pub(super) col_span: Option<Option<std::ops::Range<usize>>>,
+}
+
+impl Tuple {
+    /// Scan a raw binary tuple in a single pass without allocating `Vec<Data>` or
+    /// copying column bytes. `col_span` is `None` if `target_col >= num_cols`,
+    /// `Some(None)` if the column is NULL, or `Some(Some(range))` relative to `data`.
+    pub(super) fn scan_raw(
+        header: &Header,
+        data: &[u8],
+        target_col: usize,
+    ) -> Option<ScannedTuple> {
+        let mut offset = 0;
+        if data.len() < 2 {
+            return None;
+        }
+        let num_cols = i16::from_be_bytes([data[0], data[1]]);
+        offset += 2;
+        if num_cols == -1 {
+            return Some(ScannedTuple {
+                len: 2,
+                end: true,
+                col_span: None,
+            });
+        }
+        if num_cols < 0 {
+            return None;
+        }
+        if header.has_oid {
+            offset += 4;
+            if data.len() < offset {
+                return None;
+            }
+        }
+        let num_cols = num_cols as usize;
+        let mut col_span = None;
+        for col_idx in 0..num_cols {
+            if data.len() < offset + 4 {
+                return None;
+            }
+            let len = i32::from_be_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            offset += 4;
+            if len >= 0 {
+                let start = offset;
+                offset += len as usize;
+                if data.len() < offset {
+                    return None;
+                }
+                if col_idx == target_col {
+                    col_span = Some(Some(start..offset));
+                }
+            } else if col_idx == target_col {
+                col_span = Some(None);
+            }
+        }
+        Some(ScannedTuple {
+            len: offset,
+            end: false,
+            col_span,
+        })
+    }
 
     pub(super) fn read(header: &Header, buf: &mut impl Buf) -> Option<Self> {
         // Get a view of the buffer data to calculate needed bytes

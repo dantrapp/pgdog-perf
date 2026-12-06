@@ -15,7 +15,7 @@ use crate::{
     net::messages::{CopyData, ToBytes},
 };
 
-use super::{BinaryStream, Column, CsvStream, Error, Table, binary::Data};
+use super::{BinaryStream, Column, CsvStream, Error, Table};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum CopyFormat {
@@ -255,6 +255,7 @@ impl CopyParser {
     /// with shard numbers.
     pub(crate) async fn shard(&mut self, data: &[CopyData]) -> Result<Vec<CopyRow>, Error> {
         let mut rows = vec![];
+        let mut scratch = Vec::new();
 
         for row in data {
             match &mut self.stream {
@@ -275,18 +276,16 @@ impl CopyParser {
                         self.headers = false;
                     }
 
-                    for record in stream.records() {
-                        // Totally broken.
-                        let record = record?;
-
+                    while let Some((written, ends_len)) = stream.next_record_raw()? {
                         // pg_dump text format uses `\.` as end-of-copy marker.
-                        let is_end_marker = record.len() == 1 && record.get(0) == Some("\\.");
+                        let is_end_marker =
+                            ends_len == 1 && stream.current_field_str(ends_len, 0) == Some("\\.");
 
                         let shard = if is_end_marker {
                             Shard::All
                         } else if let Some(table) = &self.sharded_table {
-                            let key = record
-                                .get(self.sharded_column)
+                            let key = stream
+                                .current_field_str(ends_len, self.sharded_column)
                                 .ok_or_else(|| Error::NoShardingColumn)?;
 
                             if key == self.null_string {
@@ -315,7 +314,8 @@ impl CopyParser {
                             Shard::All
                         };
 
-                        rows.push(CopyRow::new(record.to_string().as_bytes(), shard));
+                        stream.write_current_formatted(written, ends_len, &mut scratch);
+                        rows.push(CopyRow::new(&scratch, shard));
                     }
                 }
 
@@ -330,9 +330,9 @@ impl CopyParser {
                         self.headers = false;
                     }
 
-                    for tuple in stream.tuples() {
-                        let tuple = tuple?;
-                        if tuple.end() {
+                    let target_col = self.sharded_column;
+                    while let Some(raw_tuple) = stream.next_raw_tuple(target_col)? {
+                        if raw_tuple.end {
                             let terminator = (-1_i16).to_be_bytes();
                             rows.push(CopyRow::new(
                                 &terminator,
@@ -341,14 +341,15 @@ impl CopyParser {
                             break;
                         }
                         let shard = if let Some(table) = &self.sharded_table {
-                            let key = tuple
-                                .get(self.sharded_column)
+                            let col = raw_tuple
+                                .col_range
                                 .ok_or_else(|| Error::NoShardingColumn)?;
-                            if let Data::Column(key) = key {
+                            if let Some(col_range) = col {
                                 if table.lookup_query.is_some() {
                                     // Binary values are decoded to their text
                                     // form to translate through the lookup.
-                                    let value = ShardingValue::new(&key[..], table.data_type);
+                                    let key_bytes = stream.slice(col_range);
+                                    let value = ShardingValue::new(key_bytes, table.data_type);
                                     let text =
                                         value.to_text()?.ok_or_else(|| Error::LookupBinaryCopy)?;
                                     let translated = Self::translate_key(
@@ -366,8 +367,9 @@ impl CopyParser {
                                         translated.as_ref(),
                                     )?
                                 } else {
+                                    let key_bytes = stream.slice(col_range);
                                     let ctx = ContextBuilder::new(table)
-                                        .data(&key[..])
+                                        .data(key_bytes)
                                         .shards(self.sharding_schema.shards)
                                         .build()?;
 
@@ -382,7 +384,7 @@ impl CopyParser {
                             Shard::All
                         };
 
-                        rows.push(CopyRow::new(&tuple.to_bytes(), shard));
+                        rows.push(CopyRow::new(stream.slice(raw_tuple.tuple_range), shard));
                     }
                 }
             }
@@ -917,5 +919,110 @@ mod lookup_result_shard_test {
         assert_eq!(rows[0].shard(), &Shard::All);
         assert_eq!(rows[1].shard(), &Shard::Direct(1));
         assert_eq!(rows[2].shard(), &Shard::All);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_copy_sharding() {
+        use std::time::Instant;
+        use crate::backend::ShardedTables;
+        use pgdog_config::{DataType, SystemCatalogsBehavior};
+
+        let table = ShardedTable {
+            column: "id".into(),
+            name: Some("events".into()),
+            data_type: DataType::Bigint,
+            ..Default::default()
+        };
+        let schema = ShardingSchema {
+            shards: 4,
+            tables: ShardedTables::new(
+                vec![table.clone()],
+                vec![],
+                false,
+                SystemCatalogsBehavior::default(),
+            ),
+            ..Default::default()
+        };
+
+        // 1) Binary COPY: 10,000 rows in 64 KiB chunks
+        const BIN_ROWS: usize = 10_000;
+        let mut raw_bin = Vec::with_capacity(BIN_ROWS * 56);
+        raw_bin.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+        raw_bin.extend_from_slice(&0_i32.to_be_bytes());
+        raw_bin.extend_from_slice(&0_i32.to_be_bytes());
+        for i in 0..BIN_ROWS as i64 {
+            raw_bin.extend_from_slice(&3_i16.to_be_bytes());
+            raw_bin.extend_from_slice(&8_i32.to_be_bytes());
+            raw_bin.extend_from_slice(&i.to_be_bytes());
+            let payload = b"checkout-completed-ok";
+            raw_bin.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+            raw_bin.extend_from_slice(payload);
+            raw_bin.extend_from_slice(&4_i32.to_be_bytes());
+            raw_bin.extend_from_slice(&(200_i32).to_be_bytes());
+        }
+        raw_bin.extend_from_slice(&(-1_i16).to_be_bytes());
+        let bin_chunks: Vec<CopyData> = raw_bin.chunks(65536).map(CopyData::new).collect();
+
+        let bin_stmt = parse("COPY events (id, msg, status) FROM STDIN WITH (FORMAT BINARY)");
+        let mut best_bin_ms = f64::MAX;
+        let mut bin_out_rows = 0usize;
+        let mut bin_out_bytes = 0usize;
+        for _ in 0..3 {
+            let mut copy = CopyParser::new(&bin_stmt, &Cluster::default()).unwrap();
+            copy.sharded_table = Some(table.clone());
+            copy.sharded_column = 0;
+            copy.sharding_schema = schema.clone();
+            let t = Instant::now();
+            let rows = copy.shard(&bin_chunks).await.unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            bin_out_rows = rows.len();
+            bin_out_bytes = rows.iter().map(|r| r.message().data().len()).sum();
+            if ms < best_bin_ms {
+                best_bin_ms = ms;
+            }
+        }
+
+        // 2) CSV COPY: 20,000 rows (5 columns) in 64 KiB chunks
+        const CSV_ROWS: usize = 20_000;
+        let mut raw_csv = String::with_capacity(CSV_ROWS * 64);
+        for i in 0..CSV_ROWS {
+            use std::fmt::Write;
+            let _ = writeln!(
+                raw_csv,
+                "{},service-{:02},us-west-2,200,checkout order {}",
+                i,
+                i % 16,
+                i * 7
+            );
+        }
+        let csv_chunks: Vec<CopyData> = raw_csv.as_bytes().chunks(65536).map(CopyData::new).collect();
+        let csv_stmt = parse("COPY events (id, svc, region, status, msg) FROM STDIN WITH (FORMAT CSV)");
+        let mut best_csv_ms = f64::MAX;
+        let mut csv_out_rows = 0usize;
+        let mut csv_out_bytes = 0usize;
+        for _ in 0..5 {
+            let mut copy = CopyParser::new(&csv_stmt, &Cluster::default()).unwrap();
+            copy.sharded_table = Some(table.clone());
+            copy.sharded_column = 0;
+            copy.sharding_schema = schema.clone();
+            let t = Instant::now();
+            let rows = copy.shard(&csv_chunks).await.unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            csv_out_rows = rows.len();
+            csv_out_bytes = rows.iter().map(|r| r.message().data().len()).sum();
+            if ms < best_csv_ms {
+                best_csv_ms = ms;
+            }
+        }
+
+        eprintln!(
+            "BENCH pgdog::CopyParser::shard BINARY (10k rows, 64 KiB chunks): best={:.2}ms (rows={}, bytes={})",
+            best_bin_ms, bin_out_rows, bin_out_bytes
+        );
+        eprintln!(
+            "BENCH pgdog::CopyParser::shard CSV (20k rows, 5 cols, 64 KiB chunks): best={:.2}ms (rows={}, bytes={})",
+            best_csv_ms, csv_out_rows, csv_out_bytes
+        );
     }
 }
