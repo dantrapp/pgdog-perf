@@ -33,6 +33,13 @@ impl Vector {
     pub fn distance_l2(&self, other: &Self) -> f32 {
         Distance::Euclidean(self, other).distance()
     }
+
+    /// Compute squared L2 distance between the vectors (monotone with L2, avoids `sqrt`).
+    #[inline]
+    pub fn distance_l2_squared(&self, other: &Self) -> f32 {
+        assert_eq!(self.len(), other.len());
+        distance_simd_rust::euclidean_distance_squared(self, other)
+    }
 }
 
 pub enum Distance<'a> {
@@ -138,19 +145,27 @@ impl Centroids<'_> {
     /// Find the shards with the closest centroids,
     /// according to the number of probes.
     pub fn shard(&self, vector: &Vector, shards: usize, probes: usize) -> Vec<usize> {
-        let mut selected = vec![];
-        let mut centroids = self.centroids.iter().enumerate().collect::<Vec<_>>();
-        centroids.sort_by(|(_, a), (_, b)| {
-            a.distance_l2(vector)
-                .partial_cmp(&b.distance_l2(vector))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let centroids = centroids.into_iter().take(probes);
-        for (i, _) in centroids {
-            selected.push(i % shards);
+        if probes == 0 || self.centroids.is_empty() {
+            return Vec::new();
         }
-
-        selected
+        let mut scored: Vec<(usize, f32)> = self
+            .centroids
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.distance_l2_squared(vector)))
+            .collect();
+        let cmp = |a: &(usize, f32), b: &(usize, f32)| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        };
+        let k = probes.min(scored.len());
+        if k < scored.len() {
+            scored.select_nth_unstable_by(k, cmp);
+            scored.truncate(k);
+        }
+        scored.sort_by(cmp);
+        scored.into_iter().map(|(i, _)| i % shards).collect()
     }
 }
 
